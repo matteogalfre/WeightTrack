@@ -1,379 +1,230 @@
-import { useState } from 'react';
-import { StyleSheet, View, Text, TouchableOpacity, ScrollView, Alert, Platform, Modal } from 'react-native';
-import * as FileSystem from 'expo-file-system';
-import * as Sharing from 'expo-sharing';
+import Ionicons from '@expo/vector-icons/Ionicons';
 import * as DocumentPicker from 'expo-document-picker';
-import { useApp, PHASE_INFO } from '@/context/AppContext';
+import * as FileSystem from 'expo-file-system/legacy';
+import * as Sharing from 'expo-sharing';
+import { useState } from 'react';
+import { Alert, Linking, Platform, View } from 'react-native';
+import { EnTete } from '@/components/EnTete';
+import { Avatar, useSaisie } from '@/components/Saisie';
+import { Carte, Ecran, Feuille, Ligne, Section, T } from '@/components/ui';
+import { enFrancais, locale, pl, tr } from '@/constants/i18n';
+import { useTheme } from '@/constants/theme';
+import { PHASE_INFO, useApp } from '@/context/AppContext';
+import { phase as phaseDe, REGLAGES_CYCLE } from '@/lib/calc';
+import { nombre } from '@/lib/format';
+import appJson from '../../app.json';
 
-type ExportFormat = 'json' | 'csv_weight' | 'csv_measurements' | 'csv_cycles';
+const REPO = 'https://github.com/matteogalfre/WeightTrack';
 
-export default function SettingsScreen() {
-  const { data, activeProfile, exportData, importData, getPhaseForDate } = useApp();
-  const [exportModalVisible, setExportModalVisible] = useState(false);
+type Format = 'json' | 'csv_weight' | 'csv_measurements' | 'csv_cycles';
 
-  const shareFile = async (content: string, fileName: string, mimeType: string) => {
+export default function Reglages() {
+  const { data, activeProfile, exportData, importData, resetAll } = useApp();
+  const ouvrir = useSaisie();
+  const { c } = useTheme();
+  const [exporter, setExporter] = useState(false);
+
+  const partager = async (contenu: string, nom: string, mime: string) => {
     if (Platform.OS === 'web') {
-      const blob = new Blob([content], { type: mimeType });
-      const url = URL.createObjectURL(blob);
+      const url = URL.createObjectURL(new Blob([contenu], { type: mime }));
       const a = document.createElement('a');
       a.href = url;
-      a.download = fileName;
+      a.download = nom;
       a.click();
       URL.revokeObjectURL(url);
-      Alert.alert('Succes', 'Fichier telecharge!');
-    } else {
-      const fileUri = FileSystem.cacheDirectory + fileName;
-      await FileSystem.writeAsStringAsync(fileUri, content, {
-        encoding: FileSystem.EncodingType.UTF8,
-      });
-      
-      if (await Sharing.isAvailableAsync()) {
-        await Sharing.shareAsync(fileUri, { 
-          mimeType: mimeType === 'application/json' ? 'application/octet-stream' : mimeType, 
-          dialogTitle: 'Exporter',
-          UTI: mimeType === 'application/json' ? 'public.json' : 'public.comma-separated-values-text',
-        });
-      } else {
-        Alert.alert('Succes', `Fichier sauvegarde: ${fileName}`);
-      }
-    }
-  };
-
-  const generateWeightCSV = () => {
-    const headers = ['Date', 'Heure', 'Profil', 'Poids (kg)', 'Phase cycle'];
-    const rows = data.weightEntries
-      .sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime())
-      .map(entry => {
-        const profile = data.profiles.find(p => p.id === entry.profileId);
-        const date = new Date(entry.date);
-        const phase = profile?.gender === 'female' ? getPhaseForDate(date) : null;
-        return [
-          date.toLocaleDateString('fr-FR'),
-          date.toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' }),
-          profile?.name || 'Inconnu',
-          entry.weight.toFixed(1),
-          phase ? PHASE_INFO[phase.phase].label : '',
-        ].join(';');
-      });
-    return [headers.join(';'), ...rows].join('\n');
-  };
-
-  const generateMeasurementsCSV = () => {
-    const headers = ['Date', 'Profil', 'Taille (cm)', 'Hanches (cm)', 'Poitrine (cm)', 'Cuisses (cm)', 'Mollets (cm)', 'Bras (cm)'];
-    const rows = data.measurementEntries
-      .sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime())
-      .map(entry => {
-        const profile = data.profiles.find(p => p.id === entry.profileId);
-        return [
-          new Date(entry.date).toLocaleDateString('fr-FR'),
-          profile?.name || 'Inconnu',
-          entry.waist || '',
-          entry.hips || '',
-          entry.chest || '',
-          entry.thighs || '',
-          entry.calves || '',
-          entry.arms || '',
-        ].join(';');
-      });
-    return [headers.join(';'), ...rows].join('\n');
-  };
-
-  const generateCyclesCSV = () => {
-    const headers = ['Date début', 'Profil', 'Durée cycle (jours)'];
-    const cycles = (data.cycleEntries || [])
-      .sort((a, b) => new Date(b.startDate).getTime() - new Date(a.startDate).getTime());
-    
-    const rows = cycles.map((entry, index) => {
-      const profile = data.profiles.find(p => p.id === entry.profileId);
-      const nextCycle = cycles[index + 1];
-      const duration = nextCycle 
-        ? Math.round((new Date(entry.startDate).getTime() - new Date(nextCycle.startDate).getTime()) / (24 * 60 * 60 * 1000))
-        : '';
-      return [
-        new Date(entry.startDate).toLocaleDateString('fr-FR'),
-        profile?.name || 'Inconnu',
-        duration,
-      ].join(';');
-    });
-    return [headers.join(';'), ...rows].join('\n');
-  };
-
-  const handleExport = async (format: ExportFormat) => {
-    setExportModalVisible(false);
-    
-    const date = new Date().toISOString().split('T')[0];
-    let content: string;
-    let fileName: string;
-    let mime: string;
-
-    try {
-      switch (format) {
-        case 'json':
-          content = exportData();
-          fileName = `weighttrack_backup_${date}.json`;
-          mime = 'application/json';
-          break;
-        case 'csv_weight':
-          content = generateWeightCSV();
-          fileName = `weighttrack_poids_${date}.csv`;
-          mime = 'text/csv';
-          break;
-        case 'csv_measurements':
-          content = generateMeasurementsCSV();
-          fileName = `weighttrack_mensurations_${date}.csv`;
-          mime = 'text/csv';
-          break;
-        case 'csv_cycles':
-          content = generateCyclesCSV();
-          fileName = `weighttrack_cycles_${date}.csv`;
-          mime = 'text/csv';
-          break;
-        default:
-          return;
-      }
-    } catch (error) {
-      console.error('Export generation error:', error);
-      Alert.alert('Erreur', 'Impossible de generer les donnees');
       return;
     }
-
-    setTimeout(async () => {
-      try {
-        await shareFile(content, fileName, mime);
-      } catch (error) {
-        console.error('Export share error:', error);
-        Alert.alert('Erreur', 'Impossible de partager le fichier');
-      }
-    }, 300);
-  };
-
-  const handleImport = async () => {
-    try {
-      const result = await DocumentPicker.getDocumentAsync({
-        type: 'application/json',
-        copyToCacheDirectory: true,
+    const uri = FileSystem.cacheDirectory + nom;
+    await FileSystem.writeAsStringAsync(uri, contenu, { encoding: FileSystem.EncodingType.UTF8 });
+    if (await Sharing.isAvailableAsync()) {
+      await Sharing.shareAsync(uri, {
+        mimeType: mime === 'application/json' ? 'application/octet-stream' : mime,
+        dialogTitle: tr('Exporter', 'Export'),
+        UTI: mime === 'application/json' ? 'public.json' : 'public.comma-separated-values-text',
       });
-
-      if (result.canceled) return;
-      
-      const file = result.assets[0];
-      let jsonString: string;
-
-      if (Platform.OS === 'web') {
-        // Web import
-        const response = await fetch(file.uri);
-        jsonString = await response.text();
-      } else {
-        // Mobile import
-        jsonString = await FileSystem.readAsStringAsync(file.uri, {
-          encoding: FileSystem.EncodingType.UTF8,
-        });
-      }
-
-      Alert.alert(
-        'Confirmer l\'import',
-        'Cette action remplacera toutes les données actuelles. Continuer?',
-        [
-          { text: 'Annuler', style: 'cancel' },
-          {
-            text: 'Importer',
-            style: 'destructive',
-            onPress: () => {
-              const success = importData(jsonString);
-              if (success) {
-                Alert.alert('Succès', 'Données importées avec succès!');
-              } else {
-                Alert.alert('Erreur', 'Fichier invalide ou corrompu');
-              }
-            },
-          },
-        ]
-      );
-    } catch (error) {
-      console.error('Import error:', error);
-      Alert.alert('Erreur', 'Impossible d\'importer le fichier');
+    } else {
+      Alert.alert(tr('Fichier enregistré', 'File saved'), nom);
     }
   };
 
-  const handleClearAll = () => {
-    Alert.alert(
-      '⚠️ Supprimer toutes les données',
-      'Cette action est irréversible. Toutes les données seront perdues.',
-      [
-        { text: 'Annuler', style: 'cancel' },
-        {
-          text: 'Tout supprimer',
-          style: 'destructive',
-          onPress: () => {
-            importData(JSON.stringify({
-              profiles: [],
-              activeProfileId: null,
-              weightEntries: [],
-              measurementEntries: [],
-            }));
-            Alert.alert('Succès', 'Toutes les données ont été supprimées');
-          },
-        },
-      ]
-    );
+  const nomProfil = (id: string) => data.profiles.find((p) => p.id === id)?.name || tr('Inconnu', 'Unknown');
+
+  // la phase d'une pesée se calcule avec les cycles et réglages de son propre profil
+  const phasePour = (profileId: string, date: string) => {
+    const p = data.profiles.find((x) => x.id === profileId);
+    if (p?.gender !== 'female') return '';
+    const ph = phaseDe(new Date(date), data.cycleEntries.filter((e) => e.profileId === profileId), p.cycleSettings || REGLAGES_CYCLE);
+    return ph ? PHASE_INFO[ph.phase].label : '';
   };
 
-  const cycleCount = (data.cycleEntries || []).length;
-  const hasFemaleProfile = data.profiles.some(p => p.gender === 'female');
+  const csvPoids = () => {
+    const tete = enFrancais ? ['Date', 'Heure', 'Profil', 'Poids (kg)', 'Phase du cycle'] : ['Date', 'Time', 'Profile', 'Weight (kg)', 'Cycle phase'];
+    const lignes = [...data.weightEntries]
+      .sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime())
+      .map((e) => {
+        const d = new Date(e.date);
+        return [
+          d.toLocaleDateString(locale),
+          d.toLocaleTimeString(locale, { hour: '2-digit', minute: '2-digit' }),
+          nomProfil(e.profileId),
+          e.weight.toFixed(1),
+          phasePour(e.profileId, e.date),
+        ].join(';');
+      });
+    return [tete.join(';'), ...lignes].join('\n');
+  };
+
+  const csvMesures = () => {
+    const tete = enFrancais
+      ? ['Date', 'Profil', 'Tour de taille (cm)', 'Hanches (cm)', 'Poitrine (cm)', 'Cuisses (cm)', 'Mollets (cm)', 'Bras (cm)']
+      : ['Date', 'Profile', 'Waist (cm)', 'Hips (cm)', 'Chest (cm)', 'Thighs (cm)', 'Calves (cm)', 'Arms (cm)'];
+    const lignes = [...data.measurementEntries]
+      .sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime())
+      .map((e) => [new Date(e.date).toLocaleDateString(locale), nomProfil(e.profileId), e.waist ?? '', e.hips ?? '', e.chest ?? '', e.thighs ?? '', e.calves ?? '', e.arms ?? ''].join(';'));
+    return [tete.join(';'), ...lignes].join('\n');
+  };
+
+  const csvCycles = () => {
+    const tete = enFrancais ? ['Début des règles', 'Profil', 'Durée du cycle (jours)'] : ['Period start', 'Profile', 'Cycle length (days)'];
+    const tries = [...data.cycleEntries].sort((a, b) => new Date(b.startDate).getTime() - new Date(a.startDate).getTime());
+    const lignes = tries.map((e, i) => {
+      // le cycle suivant du même profil, pas celui d'un autre profil
+      const suivant = tries.slice(0, i).reverse().find((x) => x.profileId === e.profileId);
+      const duree = suivant ? Math.round((new Date(suivant.startDate).getTime() - new Date(e.startDate).getTime()) / 86400000) : '';
+      return [new Date(e.startDate).toLocaleDateString(locale), nomProfil(e.profileId), duree].join(';');
+    });
+    return [tete.join(';'), ...lignes].join('\n');
+  };
+
+  const lancerExport = (f: Format) => {
+    setExporter(false);
+    const jour = new Date().toISOString().split('T')[0];
+    let contenu: string;
+    try {
+      contenu = f === 'json' ? exportData() : f === 'csv_weight' ? csvPoids() : f === 'csv_measurements' ? csvMesures() : csvCycles();
+    } catch {
+      Alert.alert(tr('Erreur', 'Error'), tr('Impossible de préparer les données.', 'Could not prepare the data.'));
+      return;
+    }
+    const nom =
+      f === 'json' ? `weighttrack_backup_${jour}.json`
+        : f === 'csv_weight' ? tr(`weighttrack_poids_${jour}.csv`, `weighttrack_weight_${jour}.csv`)
+          : f === 'csv_measurements' ? tr(`weighttrack_mensurations_${jour}.csv`, `weighttrack_measurements_${jour}.csv`)
+            : `weighttrack_cycles_${jour}.csv`;
+    // laisse la feuille se fermer avant d'ouvrir le partage d'Android
+    setTimeout(() => {
+      partager(contenu, nom, f === 'json' ? 'application/json' : 'text/csv').catch(() =>
+        Alert.alert(tr('Erreur', 'Error'), tr('Impossible de partager le fichier.', 'Could not share the file.')),
+      );
+    }, 350);
+  };
+
+  const importer = async () => {
+    try {
+      const r = await DocumentPicker.getDocumentAsync({ type: 'application/json', copyToCacheDirectory: true });
+      if (r.canceled) return;
+      const f = r.assets[0];
+      const texte = Platform.OS === 'web' ? await (await fetch(f.uri)).text() : await FileSystem.readAsStringAsync(f.uri, { encoding: FileSystem.EncodingType.UTF8 });
+      Alert.alert(tr('Restaurer cette sauvegarde ?', 'Restore this backup?'), tr('Elle remplacera toutes les données actuelles de l’app.', 'It will replace all the data currently in the app.'), [
+        { text: tr('Annuler', 'Cancel'), style: 'cancel' },
+        {
+          text: tr('Restaurer', 'Restore'),
+          style: 'destructive',
+          onPress: () => {
+            if (importData(texte)) Alert.alert(tr('Sauvegarde restaurée', 'Backup restored'));
+            else Alert.alert(tr('Fichier illisible', 'Unreadable file'), tr("Ce n'est pas une sauvegarde WeightTrack valide.", 'This is not a valid WeightTrack backup.'));
+          },
+        },
+      ]);
+    } catch {
+      Alert.alert(tr('Erreur', 'Error'), tr("Impossible d'ouvrir le fichier.", 'Could not open the file.'));
+    }
+  };
+
+  const toutSupprimer = () =>
+    Alert.alert(tr('Tout supprimer ?', 'Delete everything?'), tr('Tous les profils et toutes les données seront effacés. Impossible de revenir en arrière.', 'All profiles and all data will be erased. This cannot be undone.'), [
+      { text: tr('Annuler', 'Cancel'), style: 'cancel' },
+      { text: tr('Tout supprimer', 'Delete everything'), style: 'destructive', onPress: resetAll },
+    ]);
+
+  const lien = (url: string) => Linking.openURL(url).catch(() => {});
+  const nbCycles = data.cycleEntries.length;
+  const nbP = data.weightEntries.length;
+  const nbM = data.measurementEntries.length;
 
   return (
-    <ScrollView style={styles.container} contentContainerStyle={{ paddingBottom: 90 }}>
-      <Text style={styles.sectionTitle}>Exporter</Text>
-      
-      <View style={styles.card}>
-        <Text style={styles.cardTitle}>📤 Exporter les données</Text>
-        <Text style={styles.cardDescription}>
-          Sauvegardez vos données en JSON (backup complet) ou CSV (pour Excel/Google Sheets).
-        </Text>
-        <TouchableOpacity style={styles.button} onPress={() => setExportModalVisible(true)}>
-          <Text style={styles.buttonText}>Choisir le format d'export</Text>
-        </TouchableOpacity>
+    <Ecran entete={<EnTete titre={tr('Réglages', 'Settings')} />}>
+      {activeProfile && (
+        <Section titre={tr('Profil', 'Profile')}>
+          <Carte style={{ paddingVertical: 4 }}>
+            <Ligne
+              titre={activeProfile.name}
+              detail={`${activeProfile.height} cm${activeProfile.targetWeight ? ` · ${tr('objectif', 'goal')} ${nombre(activeProfile.targetWeight)} kg` : ''}`}
+              avant={<Avatar profil={activeProfile} taille={38} />}
+              onPress={() => ouvrir({ type: 'profil', id: activeProfile.id })}
+              chevron
+            />
+            <Ligne icone="people-outline" titre={tr('Changer de profil', 'Switch profile')} detail={tr(`${data.profiles.length} ${pl(data.profiles.length, 'profil', 'profils')} sur ce téléphone`, `${data.profiles.length} ${pl(data.profiles.length, 'profile', 'profiles')} on this phone`)} onPress={() => ouvrir({ type: 'profils' })} chevron derniere />
+          </Carte>
+        </Section>
+      )}
+
+      <Section titre={tr('Vos données', 'Your data')}>
+        <Carte style={{ paddingVertical: 4 }}>
+          <Ligne icone="share-outline" titre={tr('Exporter', 'Export')} detail={tr('Sauvegarde complète ou tableaux CSV', 'Full backup or CSV spreadsheets')} onPress={() => setExporter(true)} chevron />
+          <Ligne icone="download-outline" titre={tr('Restaurer une sauvegarde', 'Restore a backup')} detail={tr('Fichier JSON exporté depuis WeightTrack', 'A JSON file exported from WeightTrack')} onPress={importer} chevron derniere />
+        </Carte>
+        <T v="petit" style={{ paddingHorizontal: 4 }}>
+          {tr(
+            `${nbP} ${pl(nbP, 'pesée', 'pesées')}, ${nbM} ${pl(nbM, 'relevé', 'relevés')} de mensurations${nbCycles ? `, ${nbCycles} ${pl(nbCycles, 'cycle', 'cycles')}` : ''}. Tout reste sur ce téléphone : aucune donnée n'est envoyée.`,
+            `${nbP} ${pl(nbP, 'weigh-in', 'weigh-ins')}, ${nbM} measurement ${pl(nbM, 'entry', 'entries')}${nbCycles ? `, ${nbCycles} ${pl(nbCycles, 'cycle', 'cycles')}` : ''}. Everything stays on this phone: nothing is sent anywhere.`,
+          )}
+        </T>
+      </Section>
+
+      <Section titre={tr('Langue', 'Language')}>
+        <Carte style={{ paddingVertical: 4 }}>
+          <Ligne
+            icone="language-outline"
+            titre={tr("Langue de l'app", 'App language')}
+            detail={`${enFrancais ? 'Français' : 'English'} · ${tr('à changer dans les réglages Android', 'change it in Android settings')}`}
+            onPress={() => Linking.openSettings().catch(() => {})}
+            chevron
+            derniere
+          />
+        </Carte>
+      </Section>
+
+      <Section titre={tr('À propos', 'About')}>
+        <Carte style={{ paddingVertical: 4 }}>
+          <Ligne icone="star-outline" couleur="#F2A33A" titre={tr('Mettre une étoile sur GitHub', 'Star it on GitHub')} detail={tr("Ça aide d'autres personnes à trouver l'app", 'It helps other people find the app')} onPress={() => lien(REPO)} chevron />
+          <Ligne icone="bug-outline" titre={tr('Signaler un bug ou proposer une idée', 'Report a bug or suggest an idea')} onPress={() => lien(`${REPO}/issues/new/choose`)} chevron />
+          <Ligne icone="globe-outline" titre={tr('Aider à traduire', 'Help translate')} detail={tr("En français et en anglais pour l'instant", 'In English and French for now')} onPress={() => lien(`${REPO}/issues/new/choose`)} chevron />
+          <Ligne icone="document-text-outline" titre={tr('Licence', 'License')} detail={tr('GPL-3.0, logiciel libre', 'GPL-3.0, free software')} onPress={() => lien(`${REPO}/blob/main/LICENSE`)} chevron derniere />
+        </Carte>
+      </Section>
+
+      <Section titre={tr('Zone sensible', 'Danger zone')}>
+        <Carte style={{ paddingVertical: 4 }}>
+          <Ligne icone="trash-outline" couleur={c.mal} titre={tr('Tout supprimer', 'Delete everything')} detail={tr('Profils, pesées, mensurations et cycles', 'Profiles, weigh-ins, measurements and cycles')} onPress={toutSupprimer} derniere />
+        </Carte>
+      </Section>
+
+      <View style={{ alignItems: 'center', gap: 6, marginTop: 10 }}>
+        <Ionicons name="shield-checkmark-outline" size={18} color={c.bien} />
+        <T v="petit" style={{ textAlign: 'center' }}>{`WeightTrack ${appJson.expo.version}`}</T>
       </View>
 
-      <Text style={styles.sectionTitle}>Importer</Text>
-
-      <View style={styles.card}>
-        <Text style={styles.cardTitle}>📂 Restaurer une sauvegarde</Text>
-        <Text style={styles.cardDescription}>
-          Importez un fichier JSON précédemment exporté. Cela remplacera toutes les données actuelles.
-        </Text>
-        <TouchableOpacity style={[styles.button, styles.buttonSecondary]} onPress={handleImport}>
-          <Text style={styles.buttonTextSecondary}>Importer (JSON)</Text>
-        </TouchableOpacity>
-      </View>
-
-      <Text style={styles.sectionTitle}>Données actuelles</Text>
-
-      <View style={styles.statsCard}>
-        <View style={styles.statRow}>
-          <Text style={styles.statLabel}>Profils</Text>
-          <Text style={styles.statValue}>{data.profiles.length}</Text>
+      <Feuille visible={exporter} onFermer={() => setExporter(false)} titre={tr('Exporter', 'Export')}>
+        <View>
+          <Ligne icone="save-outline" titre={tr('Sauvegarde complète (JSON)', 'Full backup (JSON)')} detail={tr('Pour restaurer plus tard ou sur un autre téléphone', 'To restore later or on another phone')} onPress={() => lancerExport('json')} chevron />
+          <Ligne icone="scale-outline" titre={tr('Pesées (CSV)', 'Weigh-ins (CSV)')} detail={tr('Pour Excel ou Google Sheets', 'For Excel or Google Sheets')} onPress={() => lancerExport('csv_weight')} chevron />
+          <Ligne icone="resize-outline" titre={tr('Mensurations (CSV)', 'Measurements (CSV)')} detail={tr('Pour Excel ou Google Sheets', 'For Excel or Google Sheets')} onPress={() => lancerExport('csv_measurements')} chevron derniere={nbCycles === 0} />
+          {nbCycles > 0 && (
+            <Ligne icone="water-outline" couleur={PHASE_INFO.period.color} titre={tr('Cycles (CSV)', 'Cycles (CSV)')} detail={tr('Pour un suivi médical', 'For a medical follow-up')} onPress={() => lancerExport('csv_cycles')} chevron derniere />
+          )}
         </View>
-        <View style={styles.statRow}>
-          <Text style={styles.statLabel}>Entrées de poids</Text>
-          <Text style={styles.statValue}>{data.weightEntries.length}</Text>
-        </View>
-        <View style={styles.statRow}>
-          <Text style={styles.statLabel}>Mensurations</Text>
-          <Text style={styles.statValue}>{data.measurementEntries.length}</Text>
-        </View>
-        {hasFemaleProfile && (
-          <View style={[styles.statRow, { borderBottomWidth: 0 }]}>
-            <Text style={styles.statLabel}>Cycles menstruels</Text>
-            <Text style={styles.statValue}>{cycleCount}</Text>
-          </View>
-        )}
-      </View>
-
-      <Text style={styles.sectionTitle}>Zone de danger</Text>
-
-      <View style={[styles.card, styles.dangerCard]}>
-        <Text style={styles.cardTitle}>🗑️ Supprimer toutes les données</Text>
-        <Text style={styles.cardDescription}>
-          Supprime définitivement tous les profils et toutes les données. Cette action est irréversible.
-        </Text>
-        <TouchableOpacity style={[styles.button, styles.buttonDanger]} onPress={handleClearAll}>
-          <Text style={styles.buttonText}>Tout supprimer</Text>
-        </TouchableOpacity>
-      </View>
-
-      <View style={styles.footer}>
-        <Text style={styles.footerText}>WeightTrack Pro v1.0</Text>
-        <Text style={styles.footerSubtext}>Toutes les données sont stockées localement</Text>
-      </View>
-
-      {/* Export format modal */}
-      <Modal
-        visible={exportModalVisible}
-        animationType="slide"
-        transparent={true}
-        onRequestClose={() => setExportModalVisible(false)}
-      >
-        <View style={styles.modalOverlay}>
-          <View style={styles.modalContent}>
-            <Text style={styles.modalTitle}>Choisir le format</Text>
-            
-            <TouchableOpacity style={styles.exportOption} onPress={() => handleExport('json')}>
-              <Text style={styles.exportIcon}>💾</Text>
-              <View style={styles.exportInfo}>
-                <Text style={styles.exportName}>Sauvegarde complète (JSON)</Text>
-                <Text style={styles.exportDesc}>Pour restaurer plus tard</Text>
-              </View>
-            </TouchableOpacity>
-
-            <TouchableOpacity style={styles.exportOption} onPress={() => handleExport('csv_weight')}>
-              <Text style={styles.exportIcon}>⚖️</Text>
-              <View style={styles.exportInfo}>
-                <Text style={styles.exportName}>Historique poids (CSV)</Text>
-                <Text style={styles.exportDesc}>Compatible Excel, Google Sheets</Text>
-              </View>
-            </TouchableOpacity>
-
-            <TouchableOpacity style={styles.exportOption} onPress={() => handleExport('csv_measurements')}>
-              <Text style={styles.exportIcon}>📏</Text>
-              <View style={styles.exportInfo}>
-                <Text style={styles.exportName}>Mensurations (CSV)</Text>
-                <Text style={styles.exportDesc}>Compatible Excel, Google Sheets</Text>
-              </View>
-            </TouchableOpacity>
-
-            {hasFemaleProfile && cycleCount > 0 && (
-              <TouchableOpacity style={styles.exportOption} onPress={() => handleExport('csv_cycles')}>
-                <Text style={styles.exportIcon}>🔴</Text>
-                <View style={styles.exportInfo}>
-                  <Text style={styles.exportName}>Cycles menstruels (CSV)</Text>
-                  <Text style={styles.exportDesc}>Pour suivi médical</Text>
-                </View>
-              </TouchableOpacity>
-            )}
-
-            <TouchableOpacity 
-              style={styles.cancelButton} 
-              onPress={() => setExportModalVisible(false)}
-            >
-              <Text style={styles.cancelButtonText}>Annuler</Text>
-            </TouchableOpacity>
-          </View>
-        </View>
-      </Modal>
-    </ScrollView>
+      </Feuille>
+    </Ecran>
   );
 }
-
-const styles = StyleSheet.create({
-  container: { flex: 1, backgroundColor: '#1a1a1a', padding: 16 },
-  sectionTitle: { color: '#fff', fontSize: 18, fontWeight: 'bold', marginBottom: 16, marginTop: 8 },
-  card: { backgroundColor: '#2a2a2a', borderRadius: 12, padding: 16, marginBottom: 16 },
-  dangerCard: { borderWidth: 1, borderColor: '#ef444450' },
-  cardTitle: { color: '#fff', fontSize: 16, fontWeight: 'bold', marginBottom: 8 },
-  cardDescription: { color: '#888', fontSize: 14, lineHeight: 20, marginBottom: 16 },
-  button: { backgroundColor: '#6366f1', borderRadius: 12, padding: 16, alignItems: 'center' },
-  buttonSecondary: { backgroundColor: 'transparent', borderWidth: 2, borderColor: '#6366f1' },
-  buttonDanger: { backgroundColor: '#ef4444' },
-  buttonText: { color: '#fff', fontSize: 16, fontWeight: 'bold' },
-  buttonTextSecondary: { color: '#6366f1', fontSize: 16, fontWeight: 'bold' },
-  statsCard: { backgroundColor: '#2a2a2a', borderRadius: 12, padding: 16, marginBottom: 16 },
-  statRow: { flexDirection: 'row', justifyContent: 'space-between', paddingVertical: 12, borderBottomWidth: 1, borderBottomColor: '#333' },
-  statLabel: { color: '#888', fontSize: 16 },
-  statValue: { color: '#fff', fontSize: 16, fontWeight: 'bold' },
-  footer: { alignItems: 'center', paddingVertical: 32 },
-  footerText: { color: '#888', fontSize: 14 },
-  footerSubtext: { color: '#666', fontSize: 12, marginTop: 4 },
-  
-  // Export modal
-  modalOverlay: { flex: 1, backgroundColor: 'rgba(0,0,0,0.8)', justifyContent: 'flex-end' },
-  modalContent: { backgroundColor: '#1a1a1a', borderTopLeftRadius: 24, borderTopRightRadius: 24, padding: 20 },
-  modalTitle: { color: '#fff', fontSize: 20, fontWeight: 'bold', marginBottom: 20, textAlign: 'center' },
-  exportOption: { flexDirection: 'row', alignItems: 'center', backgroundColor: '#2a2a2a', padding: 16, borderRadius: 12, marginBottom: 12 },
-  exportIcon: { fontSize: 28, marginRight: 16 },
-  exportInfo: { flex: 1 },
-  exportName: { color: '#fff', fontSize: 16, fontWeight: '600' },
-  exportDesc: { color: '#888', fontSize: 13, marginTop: 2 },
-  cancelButton: { padding: 16, alignItems: 'center', marginTop: 8 },
-  cancelButtonText: { color: '#888', fontSize: 16 },
-});

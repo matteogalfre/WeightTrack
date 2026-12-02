@@ -16,9 +16,7 @@ Most weight apps want an account, sell a subscription or send your body data to 
 [<img src="https://raw.githubusercontent.com/ImranR98/Obtainium/main/assets/graphics/badge_obtainium.png" alt="Get it on Obtainium" height="60">](https://apps.obtainium.imranr.dev/redirect?r=obtainium://add/https://github.com/matteogalfre/WeightTrack)
 [<img src="https://raw.githubusercontent.com/Kunzisoft/Github-badge/main/get-it-on-github.png" alt="Get it on GitHub" height="60">](https://github.com/matteogalfre/WeightTrack/releases/latest)
 
-Obtainium keeps the app up to date straight from this repository's releases. Android 7.0 or newer.
-
-> The interface is in French for now.
+Obtainium keeps the app up to date straight from this repository's releases. Android 7.0 or newer. In English and French: the app follows your phone's language, or the language you pick for WeightTrack in Android settings.
 
 ## Features
 
@@ -27,7 +25,10 @@ Obtainium keeps the app up to date straight from this repository's releases. And
 - [x] Body measurements
 - [x] Cycle tracking: phases, and how they affect your weight
 - [x] Charts with variation, minimum and maximum
+- [x] Tap any entry to edit its value or date, or delete it
+- [x] Goal progress, trends over 7 days, 30 days and 3 months, and BMI
 - [x] Export your data and restore a backup
+- [x] Light and dark theme, following your phone
 
 ## Privacy
 
@@ -48,7 +49,7 @@ npx expo start      # Android, iOS or web
 
 ## Translation
 
-The interface is in French for now. An English version, or any other language, is very welcome: open an issue and we'll set it up together.
+WeightTrack speaks English and French. Want your language? All the text goes through `tr()` in [`constants/i18n.ts`](constants/i18n.ts): open an issue and we'll set it up together.
 
 ## License
 

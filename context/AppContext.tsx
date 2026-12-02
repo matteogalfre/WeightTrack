@@ -1,14 +1,17 @@
-import React, { createContext, useContext, useEffect, useState, useCallback, useMemo } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import { tr } from '@/constants/i18n';
+import { PHASES_COULEURS } from '@/constants/theme';
+import { chronologique, phase, REGLAGES_CYCLE, type InfoPhase } from '@/lib/calc';
 
-// Types
+// Types (le format des sauvegardes JSON reste compatible avec les versions précédentes)
 export type Gender = 'male' | 'female';
 
 export type CyclePhase = 'period' | 'follicular' | 'ovulation' | 'luteal';
 
 export interface CycleSettings {
-  cycleDuration: number; // default 28
-  periodDuration: number; // default 5
+  cycleDuration: number; // 28 par défaut
+  periodDuration: number; // 5 par défaut
 }
 
 export interface Profile {
@@ -18,6 +21,8 @@ export interface Profile {
   height: number;
   birthDate?: string;
   targetWeight?: number;
+  /** Poids au moment où l'objectif a été fixé : point de départ de la progression. */
+  goalStartWeight?: number;
   cycleSettings?: CycleSettings;
 }
 
@@ -27,6 +32,9 @@ export interface WeightEntry {
   weight: number;
   date: string;
 }
+
+export const MEASUREMENT_KEYS = ['waist', 'hips', 'chest', 'thighs', 'calves', 'arms'] as const;
+export type MeasurementKey = (typeof MEASUREMENT_KEYS)[number];
 
 export interface MeasurementEntry {
   id: string;
@@ -43,7 +51,7 @@ export interface MeasurementEntry {
 export interface CycleEntry {
   id: string;
   profileId: string;
-  startDate: string; // First day of period
+  startDate: string; // premier jour des règles
 }
 
 interface AppData {
@@ -62,291 +70,220 @@ const defaultData: AppData = {
   cycleEntries: [],
 };
 
-// Cycle phase calculation
-export const PHASE_INFO: Record<CyclePhase, { label: string; emoji: string; color: string; description: string }> = {
-  period: { label: 'Règles', emoji: '🔴', color: '#ef4444', description: 'Menstruation' },
-  follicular: { label: 'Folliculaire', emoji: '🌸', color: '#f59e0b', description: 'Post-règles, énergie en hausse' },
-  ovulation: { label: 'Ovulation', emoji: '✨', color: '#22c55e', description: 'Pic de fertilité' },
-  luteal: { label: 'Lutéale', emoji: '🌙', color: '#6366f1', description: 'Pré-règles, rétention possible' },
+export const PHASE_INFO: Record<CyclePhase, { label: string; color: string; description: string }> = {
+  period: { label: tr('Règles', 'Period'), color: PHASES_COULEURS.period, description: tr("L'énergie est souvent plus basse", 'Energy is often lower') },
+  follicular: { label: tr('Folliculaire', 'Follicular'), color: PHASES_COULEURS.follicular, description: tr("Après les règles, l'énergie remonte", 'After your period, energy rising') },
+  ovulation: { label: tr('Ovulation', 'Ovulation'), color: PHASES_COULEURS.ovulation, description: tr('Pic de fertilité', 'Peak fertility') },
+  luteal: { label: tr('Lutéale', 'Luteal'), color: PHASES_COULEURS.luteal, description: tr("Avant les règles, rétention d'eau possible", 'Before your period, water retention possible') },
 };
 
-export const getCyclePhase = (
-  date: Date,
-  cycles: CycleEntry[],
-  settings: CycleSettings = { cycleDuration: 28, periodDuration: 5 }
-): { phase: CyclePhase; dayInCycle: number; dayInPhase: number } | null => {
-  if (cycles.length === 0) return null;
-  
-  // Sort cycles by date descending
-  const sortedCycles = [...cycles].sort(
-    (a, b) => new Date(b.startDate).getTime() - new Date(a.startDate).getTime()
-  );
-  
-  // Find the most recent cycle that started before or on the given date
-  const relevantCycle = sortedCycles.find(c => new Date(c.startDate) <= date);
-  if (!relevantCycle) return null;
-  
-  const cycleStart = new Date(relevantCycle.startDate);
-  cycleStart.setHours(0, 0, 0, 0);
-  const targetDate = new Date(date);
-  targetDate.setHours(0, 0, 0, 0);
-  
-  const dayInCycle = Math.floor((targetDate.getTime() - cycleStart.getTime()) / (24 * 60 * 60 * 1000)) + 1;
-  
-  // If beyond cycle duration, we're in a predicted new cycle
-  const effectiveDay = ((dayInCycle - 1) % settings.cycleDuration) + 1;
-  
-  const { periodDuration, cycleDuration } = settings;
-  const ovulationDay = Math.round(cycleDuration / 2); // Usually day 14 for 28-day cycle
-  const follicularEnd = ovulationDay - 2;
-  const ovulationEnd = ovulationDay + 1;
-  
-  let phase: CyclePhase;
-  let dayInPhase: number;
-  
-  if (effectiveDay <= periodDuration) {
-    phase = 'period';
-    dayInPhase = effectiveDay;
-  } else if (effectiveDay <= follicularEnd) {
-    phase = 'follicular';
-    dayInPhase = effectiveDay - periodDuration;
-  } else if (effectiveDay <= ovulationEnd) {
-    phase = 'ovulation';
-    dayInPhase = effectiveDay - follicularEnd;
-  } else {
-    phase = 'luteal';
-    dayInPhase = effectiveDay - ovulationEnd;
-  }
-  
-  return { phase, dayInCycle: effectiveDay, dayInPhase };
+export const MEASUREMENT_LABELS: Record<MeasurementKey, string> = {
+  waist: tr('Tour de taille', 'Waist'),
+  hips: tr('Hanches', 'Hips'),
+  chest: tr('Poitrine', 'Chest'),
+  thighs: tr('Cuisses', 'Thighs'),
+  calves: tr('Mollets', 'Calves'),
+  arms: tr('Bras', 'Arms'),
 };
 
-export const getNextPeriodDate = (
-  cycles: CycleEntry[],
-  settings: CycleSettings = { cycleDuration: 28, periodDuration: 5 }
-): Date | null => {
-  if (cycles.length === 0) return null;
-  
-  const sortedCycles = [...cycles].sort(
-    (a, b) => new Date(b.startDate).getTime() - new Date(a.startDate).getTime()
-  );
-  
-  const lastCycleStart = new Date(sortedCycles[0].startDate);
-  const nextPeriod = new Date(lastCycleStart);
-  nextPeriod.setDate(nextPeriod.getDate() + settings.cycleDuration);
-  
-  return nextPeriod;
-};
+type Mesures = Partial<Record<MeasurementKey, number>>;
 
-// Context
 interface AppContextType {
   data: AppData;
   isLoading: boolean;
   activeProfile: Profile | null;
+  /** Données du profil actif, déjà filtrées et triées de la plus ancienne à la plus récente. */
+  weights: WeightEntry[];
+  measurements: MeasurementEntry[];
+  cycles: CycleEntry[];
+  cycleSettings: CycleSettings;
   addProfile: (profile: Omit<Profile, 'id'>) => void;
   updateProfile: (id: string, updates: Partial<Omit<Profile, 'id'>>) => void;
   setActiveProfile: (id: string) => void;
   deleteProfile: (id: string) => void;
   addWeightEntry: (weight: number, date?: string) => void;
+  updateWeightEntry: (id: string, weight: number, date: string) => void;
   deleteWeightEntry: (id: string) => void;
-  addMeasurementEntry: (m: Omit<MeasurementEntry, 'id' | 'profileId' | 'date'>, date?: string) => void;
+  addMeasurementEntry: (m: Mesures, date?: string) => void;
+  updateMeasurementEntry: (id: string, m: Mesures, date: string) => void;
   deleteMeasurementEntry: (id: string) => void;
   addCycleEntry: (startDate: string) => void;
+  updateCycleEntry: (id: string, startDate: string) => void;
   deleteCycleEntry: (id: string) => void;
   updateCycleSettings: (settings: CycleSettings) => void;
-  getCurrentPhase: () => ReturnType<typeof getCyclePhase>;
-  getPhaseForDate: (date: Date) => ReturnType<typeof getCyclePhase>;
+  getCurrentPhase: () => InfoPhase | null;
+  getPhaseForDate: (date: Date) => InfoPhase | null;
   exportData: () => string;
   importData: (jsonString: string) => boolean;
+  resetAll: () => void;
 }
 
 const AppContext = createContext<AppContextType | undefined>(undefined);
 
-const generateId = () => Date.now().toString(36) + Math.random().toString(36).substr(2);
+const generateId = () => Date.now().toString(36) + Math.random().toString(36).slice(2);
+const CLE = '@weighttrack';
+
+/** Remet d'aplomb des données lues (ancienne version, fichier importé) ; null si inutilisables. */
+function normaliser(brut: unknown): AppData | null {
+  if (!brut || typeof brut !== 'object') return null;
+  const d = brut as Partial<AppData>;
+  if (!Array.isArray(d.profiles)) return null;
+  const profiles = d.profiles.filter((p) => p && typeof p.id === 'string');
+  const ids = new Set(profiles.map((p) => p.id));
+  return {
+    profiles,
+    activeProfileId: d.activeProfileId && ids.has(d.activeProfileId) ? d.activeProfileId : profiles[0]?.id ?? null,
+    weightEntries: Array.isArray(d.weightEntries) ? d.weightEntries.filter((e) => e && typeof e.weight === 'number') : [],
+    measurementEntries: Array.isArray(d.measurementEntries) ? d.measurementEntries : [],
+    cycleEntries: Array.isArray(d.cycleEntries) ? d.cycleEntries : [],
+  };
+}
 
 export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [data, setData] = useState<AppData>(defaultData);
   const [isLoading, setIsLoading] = useState(true);
 
   useEffect(() => {
-    AsyncStorage.getItem('@weighttrack').then((json) => {
-      if (json) {
-        const loaded = JSON.parse(json);
-        // Merge with defaults to ensure all fields exist (backward compatibility)
-        setData({
-          ...defaultData,
-          ...loaded,
-          cycleEntries: loaded.cycleEntries || [],
-        });
-      }
-      setIsLoading(false);
-    });
+    AsyncStorage.getItem(CLE)
+      .then((json) => {
+        if (!json) return;
+        try {
+          const lu = normaliser(JSON.parse(json));
+          if (lu) setData(lu);
+        } catch {
+          // données illisibles : on démarre à vide plutôt que de planter
+        }
+      })
+      .finally(() => setIsLoading(false));
   }, []);
 
   useEffect(() => {
-    if (!isLoading) {
-      AsyncStorage.setItem('@weighttrack', JSON.stringify(data));
-    }
+    if (!isLoading) AsyncStorage.setItem(CLE, JSON.stringify(data)).catch(() => {});
   }, [data, isLoading]);
 
-  const activeProfile = data.profiles.find(p => p.id === data.activeProfileId) || null;
+  const activeProfile = data.profiles.find((p) => p.id === data.activeProfileId) || null;
+  const pid = activeProfile?.id;
+
+  const weights = useMemo(() => chronologique(data.weightEntries.filter((e) => e.profileId === pid)), [data.weightEntries, pid]);
+  const measurements = useMemo(() => chronologique(data.measurementEntries.filter((e) => e.profileId === pid)), [data.measurementEntries, pid]);
+  const cycles = useMemo(() => data.cycleEntries.filter((c) => c.profileId === pid), [data.cycleEntries, pid]);
+  const cycleSettings = activeProfile?.cycleSettings || REGLAGES_CYCLE;
 
   const addProfile = useCallback((profile: Omit<Profile, 'id'>) => {
-    const newProfile = { ...profile, id: generateId() };
-    setData(prev => ({
-      ...prev,
-      profiles: [...prev.profiles, newProfile],
-      activeProfileId: prev.activeProfileId || newProfile.id,
-    }));
+    const p = { ...profile, id: generateId() };
+    setData((prev) => ({ ...prev, profiles: [...prev.profiles, p], activeProfileId: p.id }));
   }, []);
 
   const updateProfile = useCallback((id: string, updates: Partial<Omit<Profile, 'id'>>) => {
-    setData(prev => ({
-      ...prev,
-      profiles: prev.profiles.map(p => p.id === id ? { ...p, ...updates } : p),
-    }));
+    setData((prev) => ({ ...prev, profiles: prev.profiles.map((p) => (p.id === id ? { ...p, ...updates } : p)) }));
   }, []);
 
-  const setActiveProfile = useCallback((id: string) => {
-    setData(prev => ({ ...prev, activeProfileId: id }));
-  }, []);
+  const setActiveProfile = useCallback((id: string) => setData((prev) => ({ ...prev, activeProfileId: id })), []);
 
   const deleteProfile = useCallback((id: string) => {
-    setData(prev => ({
-      ...prev,
-      profiles: prev.profiles.filter(p => p.id !== id),
-      activeProfileId: prev.activeProfileId === id ? (prev.profiles.filter(p => p.id !== id)[0]?.id || null) : prev.activeProfileId,
-      weightEntries: prev.weightEntries.filter(e => e.profileId !== id),
-      measurementEntries: prev.measurementEntries.filter(e => e.profileId !== id),
-      cycleEntries: (prev.cycleEntries || []).filter(e => e.profileId !== id),
-    }));
+    setData((prev) => {
+      const profiles = prev.profiles.filter((p) => p.id !== id);
+      return {
+        ...prev,
+        profiles,
+        activeProfileId: prev.activeProfileId === id ? profiles[0]?.id ?? null : prev.activeProfileId,
+        weightEntries: prev.weightEntries.filter((e) => e.profileId !== id),
+        measurementEntries: prev.measurementEntries.filter((e) => e.profileId !== id),
+        cycleEntries: prev.cycleEntries.filter((e) => e.profileId !== id),
+      };
+    });
   }, []);
 
   const addWeightEntry = useCallback((weight: number, date?: string) => {
-    if (!data.activeProfileId) return;
-    const entry: WeightEntry = {
-      id: generateId(),
-      profileId: data.activeProfileId,
-      weight,
-      date: date || new Date().toISOString(),
-    };
-    setData(prev => ({ ...prev, weightEntries: [...prev.weightEntries, entry] }));
-  }, [data.activeProfileId]);
+    setData((prev) => {
+      if (!prev.activeProfileId) return prev;
+      const e: WeightEntry = { id: generateId(), profileId: prev.activeProfileId, weight, date: date || new Date().toISOString() };
+      return { ...prev, weightEntries: [...prev.weightEntries, e] };
+    });
+  }, []);
+
+  const updateWeightEntry = useCallback((id: string, weight: number, date: string) => {
+    setData((prev) => ({ ...prev, weightEntries: prev.weightEntries.map((e) => (e.id === id ? { ...e, weight, date } : e)) }));
+  }, []);
 
   const deleteWeightEntry = useCallback((id: string) => {
-    setData(prev => ({
-      ...prev,
-      weightEntries: prev.weightEntries.filter(e => e.id !== id),
-    }));
+    setData((prev) => ({ ...prev, weightEntries: prev.weightEntries.filter((e) => e.id !== id) }));
   }, []);
 
-  const addMeasurementEntry = useCallback((m: Omit<MeasurementEntry, 'id' | 'profileId' | 'date'>, date?: string) => {
-    if (!data.activeProfileId) return;
-    const entry: MeasurementEntry = {
-      ...m,
-      id: generateId(),
-      profileId: data.activeProfileId,
-      date: date || new Date().toISOString(),
-    };
-    setData(prev => ({ ...prev, measurementEntries: [...prev.measurementEntries, entry] }));
-  }, [data.activeProfileId]);
+  const addMeasurementEntry = useCallback((m: Mesures, date?: string) => {
+    setData((prev) => {
+      if (!prev.activeProfileId) return prev;
+      const e: MeasurementEntry = { ...m, id: generateId(), profileId: prev.activeProfileId, date: date || new Date().toISOString() };
+      return { ...prev, measurementEntries: [...prev.measurementEntries, e] };
+    });
+  }, []);
+
+  const updateMeasurementEntry = useCallback((id: string, m: Mesures, date: string) => {
+    setData((prev) => ({
+      ...prev,
+      measurementEntries: prev.measurementEntries.map((e) => (e.id === id ? { id: e.id, profileId: e.profileId, date, ...m } : e)),
+    }));
+  }, []);
 
   const deleteMeasurementEntry = useCallback((id: string) => {
-    setData(prev => ({
-      ...prev,
-      measurementEntries: prev.measurementEntries.filter(e => e.id !== id),
-    }));
+    setData((prev) => ({ ...prev, measurementEntries: prev.measurementEntries.filter((e) => e.id !== id) }));
   }, []);
 
-  // Cycle functions
   const addCycleEntry = useCallback((startDate: string) => {
-    if (!data.activeProfileId) return;
-    const entry: CycleEntry = {
-      id: generateId(),
-      profileId: data.activeProfileId,
-      startDate,
-    };
-    setData(prev => ({ ...prev, cycleEntries: [...(prev.cycleEntries || []), entry] }));
-  }, [data.activeProfileId]);
+    setData((prev) => {
+      if (!prev.activeProfileId) return prev;
+      return { ...prev, cycleEntries: [...prev.cycleEntries, { id: generateId(), profileId: prev.activeProfileId, startDate }] };
+    });
+  }, []);
+
+  const updateCycleEntry = useCallback((id: string, startDate: string) => {
+    setData((prev) => ({ ...prev, cycleEntries: prev.cycleEntries.map((e) => (e.id === id ? { ...e, startDate } : e)) }));
+  }, []);
 
   const deleteCycleEntry = useCallback((id: string) => {
-    setData(prev => ({
-      ...prev,
-      cycleEntries: (prev.cycleEntries || []).filter(e => e.id !== id),
-    }));
+    setData((prev) => ({ ...prev, cycleEntries: prev.cycleEntries.filter((e) => e.id !== id) }));
   }, []);
 
   const updateCycleSettings = useCallback((settings: CycleSettings) => {
-    if (!data.activeProfileId) return;
-    setData(prev => ({
+    setData((prev) => ({
       ...prev,
-      profiles: prev.profiles.map(p => 
-        p.id === data.activeProfileId ? { ...p, cycleSettings: settings } : p
-      ),
+      profiles: prev.profiles.map((p) => (p.id === prev.activeProfileId ? { ...p, cycleSettings: settings } : p)),
     }));
-  }, [data.activeProfileId]);
+  }, []);
 
-  const profileCycles = useMemo(() => {
-    if (!activeProfile || !data.cycleEntries) return [];
-    return data.cycleEntries.filter(c => c.profileId === activeProfile.id);
-  }, [data.cycleEntries, activeProfile]);
+  const female = activeProfile?.gender === 'female';
+  const getPhaseForDate = useCallback(
+    (date: Date) => (female ? phase(date, cycles, cycleSettings) : null),
+    [female, cycles, cycleSettings],
+  );
+  const getCurrentPhase = useCallback(() => getPhaseForDate(new Date()), [getPhaseForDate]);
 
-  const cycleSettings = useMemo(() => {
-    return activeProfile?.cycleSettings || { cycleDuration: 28, periodDuration: 5 };
-  }, [activeProfile]);
-
-  const getCurrentPhase = useCallback(() => {
-    if (!activeProfile || activeProfile.gender !== 'female') return null;
-    return getCyclePhase(new Date(), profileCycles, cycleSettings);
-  }, [activeProfile, profileCycles, cycleSettings]);
-
-  const getPhaseForDate = useCallback((date: Date) => {
-    if (!activeProfile || activeProfile.gender !== 'female') return null;
-    return getCyclePhase(date, profileCycles, cycleSettings);
-  }, [activeProfile, profileCycles, cycleSettings]);
-
-  const exportData = useCallback(() => {
-    return JSON.stringify(data, null, 2);
-  }, [data]);
+  const exportData = useCallback(() => JSON.stringify(data, null, 2), [data]);
 
   const importData = useCallback((jsonString: string): boolean => {
     try {
-      const imported = JSON.parse(jsonString) as AppData;
-      if (!imported.profiles || !Array.isArray(imported.profiles)) {
-        return false;
-      }
-      // Ensure cycleEntries exists for backward compatibility
-      if (!imported.cycleEntries) {
-        imported.cycleEntries = [];
-      }
-      setData(imported);
+      const d = normaliser(JSON.parse(jsonString));
+      if (!d) return false;
+      setData(d);
       return true;
     } catch {
       return false;
     }
   }, []);
 
+  const resetAll = useCallback(() => setData(defaultData), []);
+
   return (
-    <AppContext.Provider value={{
-      data,
-      isLoading,
-      activeProfile,
-      addProfile,
-      updateProfile,
-      setActiveProfile,
-      deleteProfile,
-      addWeightEntry,
-      deleteWeightEntry,
-      addMeasurementEntry,
-      deleteMeasurementEntry,
-      addCycleEntry,
-      deleteCycleEntry,
-      updateCycleSettings,
-      getCurrentPhase,
-      getPhaseForDate,
-      exportData,
-      importData,
-    }}>
+    <AppContext.Provider
+      value={{
+        data, isLoading, activeProfile, weights, measurements, cycles, cycleSettings,
+        addProfile, updateProfile, setActiveProfile, deleteProfile,
+        addWeightEntry, updateWeightEntry, deleteWeightEntry,
+        addMeasurementEntry, updateMeasurementEntry, deleteMeasurementEntry,
+        addCycleEntry, updateCycleEntry, deleteCycleEntry, updateCycleSettings,
+        getCurrentPhase, getPhaseForDate, exportData, importData, resetAll,
+      }}
+    >
       {children}
     </AppContext.Provider>
   );
